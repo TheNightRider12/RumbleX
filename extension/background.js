@@ -2815,11 +2815,35 @@ function rxMutateArchiveQueue(mutator, expectedGeneration = null) {
 
 function rxArchiveSanitizeFilename(s) {
     const cleaned = String(s || 'rumble-video')
-        .replace(/[\\/:*?"<>|\u0000-\u001f]+/g, ' ')
+        .replace(/[\\/:*?"<>|\u0000-\u001f\u007f]+/g, ' ')
         .replace(/\s+/g, ' ')
-        .trim()
-        .slice(0, 120);
+        .replace(/^[. ]+|[. ]+$/g, '')
+        .slice(0, 120)
+        .replace(/[. ]+$/g, '');
     return cleaned || 'rumble-video';
+}
+
+function rxSanitizeDownloadFilename(raw) {
+    if (typeof raw !== 'string') return undefined;
+    const trimmed = raw.trim();
+    if (!trimmed) return undefined;
+    const dot = trimmed.lastIndexOf('.');
+    const hasExt = dot > 0 && dot < trimmed.length - 1 && !/[\\/:*?"<>|\s]/.test(trimmed.slice(dot + 1));
+    const rawStem = hasExt ? trimmed.slice(0, dot) : trimmed;
+    const rawExt = hasExt ? trimmed.slice(dot + 1) : '';
+    let stem = rawStem
+        .replace(/\s+/g, ' ')
+        .replace(/[<>:"/\\|?*\u0000-\u001f\u007f]/g, '_')
+        .replace(/^[. ]+|[. ]+$/g, '')
+        .slice(0, 180)
+        .replace(/[. ]+$/g, '');
+    if (!stem) stem = 'rumble_video';
+    if (/^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]|CLOCK\$)$/i.test(stem)) {
+        stem += '_';
+    }
+    if (!hasExt) return stem;
+    const ext = rawExt.replace(/[<>:"/\\|?*\u0000-\u001f\u007f]/g, '_').replace(/[. ]+$/g, '').slice(0, 16);
+    return ext ? `${stem}.${ext}` : stem;
 }
 
 // v3.24.0 — Subfolder sanitizer. Strips drive letters, leading slashes,
@@ -5673,7 +5697,7 @@ function rxHandleAuthorizedRuntimeMessage(message, sender, sendResponse, authori
     if (message.action === 'download') {
         const recoveryGeneration = rxDownloadRecoveryGeneration;
         const url = message?.data?.url;
-        const filename = message?.data?.filename;
+        const filename = rxSanitizeDownloadFilename(message?.data?.filename);
         const baseDiagnostic = {
             ...(message?.diagnostic && typeof message.diagnostic === 'object' ? message.diagnostic : {}),
             source: 'background',

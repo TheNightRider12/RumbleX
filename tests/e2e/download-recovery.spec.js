@@ -384,3 +384,25 @@ test('options archive summary exposes queued offline recovery', async ({ context
         });
     }
 });
+
+test('download filename sanitizer strips leading dots, control chars, and reserved names', async ({ serviceWorker }) => {
+    const results = await serviceWorker.evaluate(() => ({
+        leadingDots: rxSanitizeDownloadFilename('...Tucker in Qatar - 720p.tar'),
+        controlChars: rxSanitizeDownloadFilename('Line1\n\tLine2\x00\x7f - 720p.tar'),
+        onlyDots: rxSanitizeDownloadFilename('....tar'),
+        reserved: rxSanitizeDownloadFilename('CON.mp4'),
+        trailingSpace: rxSanitizeDownloadFilename('Title   .mp4 '),
+        archiveDots: rxArchiveSanitizeFilename('...Leading Dots\nTitle'),
+        empty: rxSanitizeDownloadFilename('   '),
+    }));
+
+    expect(results).toEqual({
+        leadingDots: 'Tucker in Qatar - 720p.tar',
+        controlChars: 'Line1 Line2__ - 720p.tar',
+        onlyDots: 'rumble_video.tar',
+        reserved: 'CON_.mp4',
+        trailingSpace: 'Title.mp4',
+        archiveDots: 'Leading Dots Title',
+        empty: undefined,
+    });
+});

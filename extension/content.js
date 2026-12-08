@@ -3930,7 +3930,14 @@ const VideoDownloader = {
 
     _getTitle() {
         const el = qs('.video-header-container__title') || qs('h1');
-        return el ? el.textContent.trim().replace(/[<>:"/\\|?*]/g, '_').substring(0, 120) : 'rumble_video';
+        if (!el) return 'rumble_video';
+        const cleaned = el.textContent
+            .replace(/\s+/g, ' ')
+            .replace(/[<>:"/\\|?*\u0000-\u001f\u007f]/g, '_')
+            .replace(/^[. ]+|[. ]+$/g, '')
+            .substring(0, 120)
+            .replace(/[. ]+$/g, '');
+        return cleaned || 'rumble_video';
     },
 
     _safeMediaUrl(raw, base = location.href) {
@@ -20580,7 +20587,15 @@ const StripTrackingParams = {
     _scrubLocation() {
         const cleaned = this._clean(location.href);
         if (cleaned !== location.href) {
-            try { history.replaceState(history.state, '', cleaned); } catch {}
+            try {
+                history.replaceState(history.state, '', cleaned);
+                // Scrubbing tracking params from the current URL is not a route
+                // transition; keep Router._lastUrl in sync so the queued
+                // replaceState microtask does not trigger a FeatureRuntime remount.
+                if (typeof Router === 'object' && Router) {
+                    Router._lastUrl = location.href;
+                }
+            } catch {}
         }
     },
     init() {

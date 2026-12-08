@@ -23,7 +23,7 @@
 // @updateURL    https://github.com/SysAdminDoc/RumbleX/raw/main/RumbleX.user.js
 // ==/UserScript==
 
-// Generated from the shared extension core files. Shared runtime SHA-256: 1b7457d7e4c987dd942801b935868e978a8fb5c7967dc733ab8609f73870011f
+// Generated from the shared extension core files. Shared runtime SHA-256: 97233cc8d70738d3891297137bd8f9413c54a9a912b11ac723432792575b9aa2
 // RumbleX shared settings schema. This file is the canonical source for
 // defaults and trust-boundary normalization across content, options, popup,
 // background profile/Gist restores, and the generated userscript.
@@ -7212,7 +7212,14 @@ const VideoDownloader = {
 
     _getTitle() {
         const el = qs('.video-header-container__title') || qs('h1');
-        return el ? el.textContent.trim().replace(/[<>:"/\\|?*]/g, '_').substring(0, 120) : 'rumble_video';
+        if (!el) return 'rumble_video';
+        const cleaned = el.textContent
+            .replace(/\s+/g, ' ')
+            .replace(/[<>:"/\\|?*\u0000-\u001f\u007f]/g, '_')
+            .replace(/^[. ]+|[. ]+$/g, '')
+            .substring(0, 120)
+            .replace(/[. ]+$/g, '');
+        return cleaned || 'rumble_video';
     },
 
     _safeMediaUrl(raw, base = location.href) {
@@ -23862,7 +23869,15 @@ const StripTrackingParams = {
     _scrubLocation() {
         const cleaned = this._clean(location.href);
         if (cleaned !== location.href) {
-            try { history.replaceState(history.state, '', cleaned); } catch {}
+            try {
+                history.replaceState(history.state, '', cleaned);
+                // Scrubbing tracking params from the current URL is not a route
+                // transition; keep Router._lastUrl in sync so the queued
+                // replaceState microtask does not trigger a FeatureRuntime remount.
+                if (typeof Router === 'object' && Router) {
+                    Router._lastUrl = location.href;
+                }
+            } catch {}
         }
     },
     init() {
