@@ -406,3 +406,158 @@ test('download filename sanitizer strips leading dots, control chars, and reserv
         empty: undefined,
     });
 });
+
+test('mediabunny worker trims sponsor segments from M4A audio', async ({ context, extensionId }) => {
+    const page = await context.newPage();
+    try {
+        await page.goto(`chrome-extension://${extensionId}/pages/options.html`);
+        const result = await page.evaluate(async () => {
+            const mb = await import(chrome.runtime.getURL('lib/mediabunny.min.mjs'));
+            const sampleRate = 48000;
+            const totalSeconds = 4;
+            const numSamples = sampleRate * totalSeconds;
+            const pcm = new Float32Array(numSamples);
+            for (let i = 0; i < numSamples; i++) {
+                pcm[i] = Math.sin((2 * Math.PI * 440 * i) / sampleRate) * 0.25;
+            }
+            const srcTarget = new mb.BufferTarget();
+            const srcOut = new mb.Output({ format: new mb.Mp4OutputFormat(), target: srcTarget });
+            const srcCodec = await mb.getFirstEncodableAudioCodec(['aac', 'opus'], {
+                numberOfChannels: 1,
+                sampleRate,
+                bitrate: 128000,
+            });
+            const srcAudio = new mb.AudioSampleSource({ codec: srcCodec, bitrate: 128000 });
+            srcOut.addAudioTrack(srcAudio);
+            await srcOut.start();
+            const sample = new mb.AudioSample({
+                data: pcm,
+                format: 'f32',
+                numberOfChannels: 1,
+                sampleRate,
+                timestamp: 0,
+            });
+            await srcAudio.add(sample);
+            sample.close();
+            srcAudio.close();
+            await srcOut.finalize();
+
+            const worker = new Worker(chrome.runtime.getURL('mediabunny-worker.js'), { type: 'module' });
+            const workerReply = await new Promise((resolve, reject) => {
+                const id = 'm4a-trim-test';
+                worker.addEventListener('message', (e) => {
+                    if (e.data?.id !== id || e.data?.debug) return;
+                    if (e.data.error) reject(new Error(e.data.error));
+                    else resolve(e.data);
+                });
+                worker.addEventListener('error', (e) => reject(new Error(e.message || 'worker error')));
+                worker.postMessage({
+                    id,
+                    action: 'trim-audio-m4a',
+                    buffers: [srcTarget.buffer],
+                    mimeType: 'audio/mp4',
+                    trimRanges: [{ start: 1.0, end: 2.5 }],
+                });
+            });
+            worker.terminate();
+
+            const trimmedInput = new mb.Input({
+                source: new mb.BlobSource(workerReply.blob),
+                formats: mb.ALL_FORMATS,
+            });
+            const trimmedDuration = await trimmedInput.computeDuration();
+            return {
+                mimeType: workerReply.blob.type,
+                byteLength: workerReply.blob.size,
+                removedSeconds: workerReply.removedSeconds,
+                trimmedDuration,
+            };
+        });
+
+        expect(result.mimeType).toBe('audio/mp4');
+        expect(result.byteLength).toBeGreaterThan(1000);
+        expect(result.removedSeconds).toBeGreaterThan(1.4);
+        expect(result.removedSeconds).toBeLessThan(1.6);
+        expect(result.trimmedDuration).toBeGreaterThan(2.2);
+        expect(result.trimmedDuration).toBeLessThan(2.8);
+    } finally {
+        await page.close();
+    }
+});
+
+test('mediabunny worker normalizes non-zero starting timestamps before trimming', async ({ context, serviceWorker }) => {
+    const extensionId = new URL(serviceWorker.url()).host;
+    const page = await context.newPage();
+    try {
+        await page.goto(`chrome-extension://${extensionId}/pages/options.html`);
+        const result = await page.evaluate(async () => {
+            const mb = await import(chrome.runtime.getURL('lib/mediabunny.min.mjs'));
+            const sampleRate = 48000;
+            const totalSeconds = 4;
+            const ptsOffset = 100.0;
+            const framesPerChunk = 1024;
+            const totalFrames = sampleRate * totalSeconds;
+
+            const srcTarget = new mb.BufferTarget();
+            const srcOutput = new mb.Output({ format: new mb.Mp4OutputFormat(), target: srcTarget });
+            const codec = await mb.getFirstEncodableAudioCodec(['aac', 'opus'], {
+                numberOfChannels: 1, sampleRate, bitrate: 96000,
+            });
+            const srcAudio = new mb.AudioSampleSource({ codec, bitrate: 96000 });
+            srcOutput.addAudioTrack(srcAudio);
+            await srcOutput.start();
+
+            for (let offset = 0; offset < totalFrames; offset += framesPerChunk) {
+                const count = Math.min(framesPerChunk, totalFrames - offset);
+                const pcm = new Float32Array(count);
+                const sample = new mb.AudioSample({
+                    data: pcm,
+                    format: 'f32',
+                    numberOfChannels: 1,
+                    sampleRate,
+                    timestamp: ptsOffset + offset / sampleRate,
+                });
+                await srcAudio.add(sample);
+                sample.close();
+            }
+            srcAudio.close();
+            await srcOutput.finalize();
+
+            const worker = new Worker(chrome.runtime.getURL('mediabunny-worker.js'), { type: 'module' });
+            const workerReply = await new Promise((resolve, reject) => {
+                const id = 'm4a-offset-trim-test';
+                worker.addEventListener('message', (e) => {
+                    if (e.data?.id !== id || e.data?.debug) return;
+                    if (e.data.error) reject(new Error(e.data.error));
+                    else resolve(e.data);
+                });
+                worker.addEventListener('error', (e) => reject(new Error(e.message || 'worker error')));
+                worker.postMessage({
+                    id,
+                    action: 'trim-audio-m4a',
+                    buffers: [srcTarget.buffer],
+                    mimeType: 'audio/mp4',
+                    trimRanges: [{ start: 1.0, end: 2.5 }],
+                });
+            });
+            worker.terminate();
+
+            const trimmedInput = new mb.Input({
+                source: new mb.BlobSource(workerReply.blob),
+                formats: mb.ALL_FORMATS,
+            });
+            const trimmedDuration = await trimmedInput.computeDuration();
+            return {
+                removedSeconds: workerReply.removedSeconds,
+                trimmedDuration,
+            };
+        });
+
+        expect(result.removedSeconds).toBeGreaterThan(1.4);
+        expect(result.removedSeconds).toBeLessThan(1.6);
+        expect(result.trimmedDuration).toBeGreaterThan(2.2);
+        expect(result.trimmedDuration).toBeLessThan(2.8);
+    } finally {
+        await page.close();
+    }
+});

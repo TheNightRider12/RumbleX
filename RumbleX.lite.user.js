@@ -23,7 +23,7 @@
 // @updateURL    https://github.com/SysAdminDoc/RumbleX/raw/main/RumbleX.lite.user.js
 // ==/UserScript==
 
-// Generated from the shared extension core files. Shared runtime SHA-256: 97233cc8d70738d3891297137bd8f9413c54a9a912b11ac723432792575b9aa2
+// Generated from the shared extension core files. Shared runtime SHA-256: 6924eceb3309ae193fc8525a3005d98de077f2e881301f17111eb4a5ce824570
 // RumbleX shared settings schema. This file is the canonical source for
 // defaults and trust-boundary normalization across content, options, popup,
 // background profile/Gist restores, and the generated userscript.
@@ -1695,7 +1695,20 @@
   "segmentServerTestHttp": "Your server answered with an error (HTTP {status}).",
   "segmentServerTestInvalid": "Something answered, but it does not look like a SponsorBlock server.",
   "segmentServerTestFailed": "Could not reach your server. Check the address and that the server is running.",
-  "segmentServerTestSaveFirst": "Save your changes first. The test uses the saved address."
+  "segmentServerTestSaveFirst": "Save your changes first. The test uses the saved address.",
+  "dlSelectedAudio": "Selected: {quality}",
+  "dlM4aTrimmed": "M4A (Trimmed)",
+  "dlM4aTrimmedNote": "Strips {count} sponsor segments ({time})",
+  "dlM4aOriginal": "M4A (Original)",
+  "dlM4aOriginalNote": "Direct browser download",
+  "dlM4aAudio": "M4A",
+  "dlM4aAudioNote": "Audio only (AAC)",
+  "dlFetchingAudio": "Fetching audio stream…",
+  "dlTrimmingM4a": "Trimming sponsor segments from M4A…",
+  "dlM4aTrimDone": "Download complete! Stripped {time} of sponsor segments.",
+  "dlDone": "Download complete!",
+  "dlCancelled": "Download cancelled.",
+  "dlConvertingM4a": "Extracting & trimming M4A audio…"
 });
     const STORAGE_KEYS_WITH_CHANGE_EVENTS = ['rx_settings'];
     const ALLOWED_REQUEST_HOSTS = ['rumble.com', 'rumble.cloud', '1a-1791.com'];
@@ -7266,6 +7279,23 @@ const VideoDownloader = {
         return Array.isArray(all[key]) ? all[key] : [];
     },
 
+    _allKnownSponsorSegments() {
+        const local = this._localSponsorSegments();
+        const key = location.pathname.match(/^\/(v[a-z0-9]+)/)?.[1];
+        if (key && typeof SponsorBlockRX !== 'undefined' && SponsorBlockRX._serverVideo === key && SponsorBlockRX._serverSegments?.length) {
+            return [...local, ...SponsorBlockRX._serverSegments];
+        }
+        return local;
+    },
+
+    async _resolveSponsorSegments() {
+        const key = location.pathname.match(/^\/(v[a-z0-9]+)/)?.[1];
+        if (key && typeof SponsorBlockRX !== 'undefined' && SponsorBlockRX._serverEnabled?.()) {
+            try { await SponsorBlockRX._lookupServer(); } catch {}
+        }
+        return this._allKnownSponsorSegments();
+    },
+
     // Overlapping marks would each remove the same segments and then be counted
     // twice in the "removed" total, so they collapse into disjoint ranges first.
     _mergeSponsorRanges(segments) {
@@ -7448,9 +7478,8 @@ const VideoDownloader = {
     // Applied at the point the segment list is resolved so every download path
     // trims identically. Returns the plan as well as the URLs, because the
     // caller reports what was cut and writes it into the sidecar.
-    _applySponsorTrim(segmentEntries) {
+    _applySponsorTrim(segmentEntries, marks = this._allKnownSponsorSegments()) {
         if (!Settings.get('sponsorTrimDownloads')) return null;
-        const marks = this._localSponsorSegments();
         if (!marks.length) return null;
         const plan = this._planSponsorTrim(segmentEntries, marks);
         return plan.removedCount ? plan : null;
@@ -7571,6 +7600,12 @@ const VideoDownloader = {
             && typeof VideoDecoder === 'function';
     },
 
+    _supportsMediabunnyAudio() {
+        return this._supportsMediabunnyWorker()
+            && typeof AudioDecoder === 'function'
+            && typeof AudioEncoder === 'function';
+    },
+
     async _getMediabunnyWorker() {
         if (this._mediabunnyWorker) return this._mediabunnyWorker;
         if (!this._supportsMediabunnyWorker()) {
@@ -7598,11 +7633,10 @@ const VideoDownloader = {
         );
     },
 
-    async _transmuxWithMediabunny(tsBuffers, signal) {
+    async _runMediabunnyTask(payload, inputBytes, signal) {
         const worker = await this._getMediabunnyWorker();
         return new Promise((resolve, reject) => {
             const id = Date.now() + Math.random();
-            const inputBytes = tsBuffers.reduce((total, buffer) => total + (buffer?.byteLength || 0), 0);
             const timeoutMs = this._workerTimeoutMs(inputBytes);
             let workerDiagnostic = { engine: 'mediabunnyWebCodecs', stage: 'worker-dispatch', inputBytes };
             const timeout = setTimeout(() => {
@@ -7645,7 +7679,7 @@ const VideoDownloader = {
                     reject(error);
                 } else {
                     workerDiagnostic = { ...workerDiagnostic, ...(e.data.diagnostic || {}) };
-                    resolve(e.data.blob);
+                    resolve(e.data);
                 }
             };
             const errorHandler = (e) => {
@@ -7664,10 +7698,26 @@ const VideoDownloader = {
             worker.addEventListener('messageerror', errorHandler);
             if (signal?.aborted) return abortHandler();
             signal?.addEventListener('abort', abortHandler, { once: true });
-            // Do not transfer here: if the experimental path fails, the mux.js
-            // fallback still needs the original buffers.
-            worker.postMessage({ id, action: 'transmux-mediabunny', buffers: tsBuffers });
+            worker.postMessage({ id, ...payload });
         });
+    },
+
+    async _transmuxWithMediabunny(tsBuffers, signal) {
+        const inputBytes = tsBuffers.reduce((total, buffer) => total + (buffer?.byteLength || 0), 0);
+        // Do not transfer here: if the experimental path fails, the mux.js
+        // fallback still needs the original buffers.
+        const result = await this._runMediabunnyTask({ action: 'transmux-mediabunny', buffers: tsBuffers }, inputBytes, signal);
+        return result.blob;
+    },
+
+    async _trimAudioToM4aWithMediabunny(buffers, { mimeType = 'video/mp2t', trimRanges = [], signal } = {}) {
+        const inputBytes = buffers.reduce((total, buffer) => total + (buffer?.byteLength || 0), 0);
+        const result = await this._runMediabunnyTask(
+            { action: 'trim-audio-m4a', buffers, mimeType, trimRanges },
+            inputBytes,
+            signal,
+        );
+        return { blob: result.blob, removedSeconds: Number(result.removedSeconds) || 0 };
     },
 
     async _streamMediabunnyHlsToWritable(quality, writable, {
@@ -9020,6 +9070,23 @@ const VideoDownloader = {
                 if (Number(q.size) > 0) q.sizeConfirmed = true;
                 upsert(q);
             }
+            const hlsAudioCandidates = qualities.filter((q) => !q.directUrl && q.type !== 'tar');
+            if (this._hlsUrl && this._supportsMediabunnyAudio() && hlsAudioCandidates.length
+                && !qualities.some((q) => q.uaKind === 'audio')) {
+                const lowestHls = hlsAudioCandidates.reduce(
+                    (best, q) => ((q.height || 9999) < (best.height || 9999) ? q : best),
+                    hlsAudioCandidates[0],
+                );
+                upsert({
+                    label: rxT('downloadAudioOnlyRow', 'Audio only'),
+                    type: 'm4a',
+                    uaKind: 'audio',
+                    height: lowestHls.height,
+                    size: lowestHls.size,
+                    extractAudioM4a: true,
+                    token: 'audio',
+                });
+            }
 
             // Empty-state placeholder: dismissed automatically as soon as the
             // first row (from embed API OR deep scan) lands, so users never
@@ -9145,15 +9212,88 @@ const VideoDownloader = {
         }
     },
 
-    _showFormatPicker(quality, title) {
-        // Direct CDN URL (MP4 or TAR) — straight to browser download.
+    _makeFormatButton(main, note, onClick) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'rx-dl-format-btn';
+        btn.appendChild(document.createTextNode(main));
+        if (note) {
+            const small = document.createElement('small');
+            small.textContent = note;
+            btn.appendChild(small);
+        }
+        btn.addEventListener('click', onClick);
+        return btn;
+    },
+
+    async _showAudioFormatPicker(quality, title) {
+        const key = location.pathname.match(/^\/(v[a-z0-9]+)/)?.[1] || null;
+        if (typeof SponsorBlockRX !== 'undefined' && SponsorBlockRX._serverEnabled?.()
+            && (SponsorBlockRX._serverVideo !== key || SponsorBlockRX._serverLookupPromise)) {
+            this._setBodyText('rx-dl-status', rxT('sbServerChecking', 'Checking your segment server…'));
+        }
+        const sponsorMarks = await this._resolveSponsorSegments();
+        const ranges = this._mergeSponsorRanges(sponsorMarks);
+        if (ranges.length) {
+            const marked = ranges.reduce((sum, r) => sum + (r.end - r.start), 0);
+            const body = this._getBody();
+            if (!body) return;
+            body.textContent = '';
+            const status = document.createElement('div');
+            status.className = 'rx-dl-status';
+            status.textContent = rxT('dlSelectedAudio', 'Selected: {quality}', { quality: quality.label || 'Audio' });
+            body.appendChild(status);
+            const row = document.createElement('div');
+            row.className = 'rx-dl-format-row';
+            body.appendChild(row);
+            row.appendChild(this._makeFormatButton(
+                rxT('dlM4aTrimmed', 'M4A (Trimmed)'),
+                rxT('dlM4aTrimmedNote', 'Strips {count} sponsor segments ({time})', { count: ranges.length, time: this._fmtClock(marked) }),
+                () => (quality.directUrl
+                    ? this._startTrimmedAudioDownload(quality, title)
+                    : this._startDownload(quality, title, 'm4a', { trimSponsor: true })),
+            ));
+            row.appendChild(this._makeFormatButton(
+                rxT('dlM4aOriginal', 'M4A (Original)'),
+                quality.directUrl
+                    ? rxT('dlM4aOriginalNote', 'Direct browser download')
+                    : 'Extracts full M4A audio',
+                () => (quality.directUrl
+                    ? this._startDirectDownload(quality, title)
+                    : this._startDownload(quality, title, 'm4a', { trimSponsor: false })),
+            ));
+            return;
+        }
         if (quality.directUrl) {
+            this._startDirectDownload(quality, title);
+        } else {
+            this._startDownload(quality, title, 'm4a', { trimSponsor: false });
+        }
+    },
+
+    _showFormatPicker(quality, title) {
+        // Direct CDN URL (MP4 or TAR) — straight to browser download, unless
+        // this is an audio-only M4A we can inspect for SponsorBlock segments.
+        if (quality.directUrl) {
+            if (quality.uaKind === 'audio' && this._supportsMediabunnyAudio()) {
+                void this._showAudioFormatPicker(quality, title);
+                return;
+            }
             this._startDirectDownload(quality, title);
             return;
         }
 
         if (!this._hlsUrl) {
             this._setBodyText('rx-dl-error', 'Rumble did not provide a valid HLS playlist for this quality.');
+            return;
+        }
+
+        if (quality.extractAudioM4a) {
+            if (this._supportsMediabunnyAudio()) {
+                void this._showAudioFormatPicker(quality, title);
+                return;
+            }
+            this._startDownload(quality, title, 'm4a');
             return;
         }
 
@@ -9187,19 +9327,7 @@ const VideoDownloader = {
         row.className = 'rx-dl-format-row';
         body.appendChild(row);
 
-        const makeBtn = (main, note, onClick) => {
-            const btn = document.createElement('button');
-            btn.type = 'button';
-            btn.className = 'rx-dl-format-btn';
-            btn.appendChild(document.createTextNode(main));
-            if (note) {
-                const small = document.createElement('small');
-                small.textContent = note;
-                btn.appendChild(small);
-            }
-            btn.addEventListener('click', onClick);
-            return btn;
-        };
+        const makeBtn = (main, note, onClick) => this._makeFormatButton(main, note, onClick);
         if (!prefersDisk || !canStreamToDisk) {
             row.appendChild(makeBtn('MP4', 'Converted in browser', () => this._startDownload(quality, title, 'mp4')));
         } else if (canStreamMp4) {
@@ -9244,8 +9372,7 @@ const VideoDownloader = {
     // Only rendered when this video actually has marks, because the choice is
     // meaningless otherwise and an always-present dead toggle trains people to
     // ignore it. Mirrors the options-page setting rather than shadowing it.
-    _mountSponsorTrimToggle(body) {
-        const marks = this._localSponsorSegments();
+    _mountSponsorTrimToggle(body, marks = this._allKnownSponsorSegments(), { exact = false } = {}) {
         if (!marks.length) return;
         const ranges = this._mergeSponsorRanges(marks);
         if (!ranges.length) return;
@@ -9266,13 +9393,15 @@ const VideoDownloader = {
         wrap.append(box, text);
         body.appendChild(wrap);
 
-        const note = document.createElement('div');
-        note.className = 'rx-dl-tar-note';
-        note.textContent = rxT(
-            'dlSponsorTrimNote',
-            'Only stream segments that fall entirely inside a marked range are dropped, so a little of a mark can survive at each edge. Nothing is re-encoded.',
-        );
-        body.appendChild(note);
+        if (!exact) {
+            const note = document.createElement('div');
+            note.className = 'rx-dl-tar-note';
+            note.textContent = rxT(
+                'dlSponsorTrimNote',
+                'Only stream segments that fall entirely inside a marked range are dropped, so a little of a mark can survive at each edge. Nothing is re-encoded.',
+            );
+            body.appendChild(note);
+        }
     },
 
     _newOperationId(prefix) {
@@ -9501,6 +9630,83 @@ const VideoDownloader = {
         return RxDownloadDiagnostics.record(payload)
             .catch(() => ({ ok: false }))
             .finally(() => RxDownloadDiagnostics.mountActions(target));
+    },
+
+    async _startTrimmedAudioDownload(quality, title) {
+        const operationId = this._newOperationId('m4a-trim-download');
+        const diagnosticUrls = quality?.directUrl ? [{ role: 'download', url: quality.directUrl }] : [];
+        let stage = 'segment-download';
+        if (Number(quality?.size) > this._MAX_IN_MEMORY_BYTES) {
+            this._setBodyText('rx-dl-error', `This stream exceeds the ${this._formatSize(this._MAX_IN_MEMORY_BYTES)} safe in-memory conversion limit.`);
+            return;
+        }
+        this._downloadController?.abort();
+        const controller = new AbortController();
+        this._downloadController = controller;
+        const { signal } = controller;
+
+        const body = this._setBody('');
+        const wrap = document.createElement('div');
+        wrap.className = 'rx-dl-progress-wrap';
+        const statusEl = document.createElement('div');
+        statusEl.className = 'rx-dl-status';
+        statusEl.setAttribute('role', 'status');
+        statusEl.textContent = rxT('dlFetchingAudio', 'Fetching audio stream…');
+        const cancel = document.createElement('button');
+        cancel.type = 'button';
+        cancel.className = 'rx-dl-cancel';
+        cancel.textContent = rxT('dlCancel', 'Cancel');
+        cancel.addEventListener('click', () => controller.abort());
+        wrap.append(statusEl, cancel);
+        body.appendChild(wrap);
+
+        try {
+            const sponsorMarks = await this._resolveSponsorSegments();
+            const trimRanges = this._mergeSponsorRanges(sponsorMarks);
+            const resp = await RXPlatform.fetch(quality.directUrl, { signal });
+            if (!resp.ok) throw this._httpError(resp, stage, quality.directUrl);
+            const buffer = await resp.arrayBuffer();
+            if (buffer.byteLength > this._MAX_IN_MEMORY_BYTES) {
+                const error = new Error(`Stream exceeded the ${this._formatSize(this._MAX_IN_MEMORY_BYTES)} safe in-memory conversion limit.`);
+                error.code = 'in-memory-limit';
+                throw error;
+            }
+            if (signal.aborted) throw new DOMException('The download was cancelled.', 'AbortError');
+
+            stage = 'mux';
+            statusEl.textContent = rxT('dlTrimmingM4a', 'Trimming sponsor segments from M4A…');
+            const { blob, removedSeconds } = await this._trimAudioToM4aWithMediabunny([buffer], {
+                mimeType: 'audio/mp4',
+                trimRanges,
+                signal,
+            });
+            if (signal.aborted) throw new DOMException('The download was cancelled.', 'AbortError');
+
+            stage = 'save';
+            const outStub = `${title} - ${quality.label}`;
+            this._triggerSave(blob, `${outStub}.m4a`, 'audio/mp4');
+            const sponsor = this._sponsorSidecarFields(this._planSponsorTrim([], sponsorMarks));
+            const format = this._formatSidecarFields(quality);
+            this._writeSidecars(outStub, sponsor || format ? { ...sponsor, ...format } : null);
+            this._setBodyText(
+                'rx-dl-done',
+                removedSeconds > 0
+                    ? rxT('dlM4aTrimDone', 'Download complete! Stripped {time} of sponsor segments.', { time: this._fmtClock(removedSeconds) })
+                    : rxT('dlDone', 'Download complete!'),
+            );
+        } catch (e) {
+            if (e?.name === 'AbortError') {
+                this._setBodyText('rx-dl-status', rxT('dlCancelled', 'Download cancelled.'));
+                return;
+            }
+            const errorBody = this._setBodyText('rx-dl-error', rxT('dlError', 'Error: {reason}', { reason: e?.message || e }));
+            void this._reportFailure({
+                operation: 'm4a-trim-download', operationId, stage, error: e,
+                quality, format: 'm4a', urls: diagnosticUrls,
+            }, errorBody);
+        } finally {
+            if (this._downloadController === controller) this._downloadController = null;
+        }
     },
 
     async _startDirectDownload(quality, title) {
@@ -9770,7 +9976,7 @@ const VideoDownloader = {
         }
     },
 
-    async _startDownload(quality, title, format) {
+    async _startDownload(quality, title, format, { trimSponsor = null } = {}) {
         const operationId = this._newOperationId('hls-download');
         let stage = 'master-playlist';
         const diagnosticUrls = [];
@@ -9827,7 +10033,15 @@ const VideoDownloader = {
                 },
             });
 
-            const trim = this._applySponsorTrim(resolved.segmentEntries);
+            const sponsorMarks = await this._resolveSponsorSegments();
+            const isM4a = format === 'm4a';
+            const trim = isM4a ? null : this._applySponsorTrim(resolved.segmentEntries, sponsorMarks);
+            const shouldTrimM4a = trimSponsor !== null
+                ? !!trimSponsor
+                : !!Settings.get('sponsorTrimDownloads');
+            const m4aRanges = isM4a && shouldTrimM4a
+                ? this._mergeSponsorRanges(sponsorMarks)
+                : [];
             const segmentUrls = trim ? trim.entries.map((entry) => entry.url) : resolved.segmentUrls;
             if (trim) {
                 setProgress(4, rxT(
@@ -9837,7 +10051,7 @@ const VideoDownloader = {
                 ));
             }
             const sidecarExtra = this._sponsorSidecarFields(
-                trim || this._planSponsorTrim(resolved.segmentEntries, this._localSponsorSegments()),
+                trim || this._planSponsorTrim(resolved.segmentEntries, sponsorMarks),
             );
 
             const total = segmentUrls.length;
@@ -9860,8 +10074,7 @@ const VideoDownloader = {
                 return results;
             };
 
-            if (format === 'mp4') {
-                // MP4: download all segments then transmux in Web Worker
+            if (format === 'mp4' || isM4a) {
                 stage = 'segment-download';
                 setProgress(5, `Downloading 0/${total} segments...`);
                 const tsBuffers = [];
@@ -9876,16 +10089,37 @@ const VideoDownloader = {
                 }
 
                 stage = 'mux';
-                setProgress(78, 'Converting to MP4 (Web Worker)...');
-                const mp4Blob = await this._transmuxWithWorker(tsBuffers, signal);
+                let outBlob;
+                let m4aRemovedSeconds = 0;
+                if (isM4a) {
+                    setProgress(78, rxT('dlConvertingM4a', 'Extracting & trimming M4A audio…'));
+                    const trimmed = await this._trimAudioToM4aWithMediabunny(tsBuffers, {
+                        mimeType: 'video/mp2t',
+                        trimRanges: m4aRanges,
+                        signal,
+                    });
+                    outBlob = trimmed.blob;
+                    m4aRemovedSeconds = Number(trimmed.removedSeconds) || 0;
+                } else {
+                    setProgress(78, 'Converting to MP4 (Web Worker)...');
+                    outBlob = await this._transmuxWithWorker(tsBuffers, signal);
+                }
                 if (signal.aborted) throw new DOMException('The download was cancelled.', 'AbortError');
                 tsBuffers.length = 0;
 
                 stage = 'save';
                 setProgress(100, 'Starting download...');
-                this._triggerSave(mp4Blob, `${title} - ${quality.label}.mp4`, 'video/mp4');
-                this._writeSidecars(`${title} - ${quality.label}`, sidecarExtra);
-                this._setBody('<div class="rx-dl-done">Download complete!</div>');
+                const outStub = isM4a ? `${title} - Audio` : `${title} - ${quality.label}`;
+                const outExt = isM4a ? 'm4a' : 'mp4';
+                const outMime = isM4a ? 'audio/mp4' : 'video/mp4';
+                this._triggerSave(outBlob, `${outStub}.${outExt}`, outMime);
+                this._writeSidecars(outStub, sidecarExtra);
+                this._setBodyText(
+                    'rx-dl-done',
+                    isM4a && m4aRemovedSeconds > 0
+                        ? rxT('dlM4aTrimDone', 'Download complete! Stripped {time} of sponsor segments.', { time: this._fmtClock(m4aRemovedSeconds) })
+                        : 'Download complete!',
+                );
             } else {
                 // TS: download in chunks, build Blob
                 stage = 'segment-download';
@@ -20419,29 +20653,43 @@ const SponsorBlockRX = {
     // segments keep skipping whatever the server does.
     async _lookupServer() {
         const videoId = this._videoKey();
-        if (!videoId || this._serverVideo === videoId || !this._serverEnabled()) return;
+        if (!videoId || !this._serverEnabled()) return;
+        if (this._serverLookupPromise && this._serverLookupVideo === videoId) {
+            return this._serverLookupPromise;
+        }
+        if (this._serverVideo === videoId) return;
         this._serverVideo = videoId;
+        this._serverLookupVideo = videoId;
         const generation = this._rxLifecycleGeneration;
         this._setServerNote(rxT('sbServerChecking', 'Checking your segment server…'));
-        let response = null;
-        try {
-            response = await RXPlatform.sendMessage({ action: 'segmentServerLookup', videoId });
-        } catch { response = null; }
-        if (generation !== this._rxLifecycleGeneration || this._videoKey() !== videoId) return;
-        if (response?.ok) {
-            this._serverRaw = this._cleanServerSegments(response.segments);
-            this._mergeServer();
-            this._setServerNote(this._serverRaw.length
-                ? rxT('sbServerFound', 'Segments from your server: {count}', { count: this._serverRaw.length })
-                : rxT('sbServerNone', 'Your server has no segments for this video'));
-        } else {
-            this._serverRaw = [];
-            this._serverSegments = [];
-            this._setServerNote(rxT('sbServerUnreachable', 'Could not reach your segment server'));
-        }
-        this._refreshPanel();
-        const v = qs('video');
-        if (v?.duration) this._renderMarkers(v.duration);
+        const task = (async () => {
+            let response = null;
+            try {
+                response = await RXPlatform.sendMessage({ action: 'segmentServerLookup', videoId });
+            } catch { response = null; }
+            if (generation !== this._rxLifecycleGeneration || this._videoKey() !== videoId) return;
+            if (response?.ok) {
+                this._serverRaw = this._cleanServerSegments(response.segments);
+                this._mergeServer();
+                this._setServerNote(this._serverRaw.length
+                    ? rxT('sbServerFound', 'Segments from your server: {count}', { count: this._serverRaw.length })
+                    : rxT('sbServerNone', 'Your server has no segments for this video'));
+            } else {
+                this._serverRaw = [];
+                this._serverSegments = [];
+                this._setServerNote(rxT('sbServerUnreachable', 'Could not reach your segment server'));
+            }
+            this._refreshPanel();
+            const v = qs('video');
+            if (v?.duration) this._renderMarkers(v.duration);
+        })().finally(() => {
+            if (this._serverLookupPromise === task) {
+                this._serverLookupPromise = null;
+                this._serverLookupVideo = null;
+            }
+        });
+        this._serverLookupPromise = task;
+        return task;
     },
 
     _sendOutcome(response) {
@@ -20846,6 +21094,8 @@ const SponsorBlockRX = {
         this._serverRaw = [];
         this._serverSegments = [];
         this._serverVideo = null;
+        this._serverLookupPromise = null;
+        this._serverLookupVideo = null;
         this._serverNote = '';
         this._sendBusy = false;
     }

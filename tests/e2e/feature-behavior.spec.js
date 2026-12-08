@@ -2587,6 +2587,133 @@ test('VideoDownloader trims only the stream segments a mark fully covers', async
     expect(result.written.title).toBe('Feature Fixture Video');
 });
 
+test('audio format picker awaits server segments and trims when M4A (Trimmed) is chosen even with sponsorTrimDownloads false', async () => {
+    const result = await inHarness(async () => {
+        history.replaceState({}, '', '/v7jdg2k-audio-trim-fixture.html');
+        const harness = globalThis.__RumbleXFeatureHarness;
+        const dl = harness.features.find((f) => f.id === 'videoDownload');
+        const sb = harness.features.find((f) => f.id === 'sponsorBlock');
+
+        const realGet = Settings.get.bind(Settings);
+        const realServerEnabled = sb._serverEnabled;
+        const realLookupServer = sb._lookupServer;
+        const realMediabunnyAudio = dl._supportsMediabunnyAudio;
+        const realHls = dl._hlsUrl;
+        const realStartTrimmed = dl._startTrimmedAudioDownload;
+        const realStartDownload = dl._startDownload;
+
+        const store = {
+            sponsorTrimDownloads: false,
+            sponsorSegments: {},
+            segmentSkipMode: 'community',
+            segmentServerUrl: 'https://sb.example.invalid',
+        };
+        Settings.get = (k) => (Object.hasOwn(store, k) ? store[k] : realGet(k));
+        sb._serverEnabled = () => true;
+        dl._supportsMediabunnyAudio = () => true;
+        dl._hlsUrl = 'https://rumble.com/master.m3u8';
+
+        let lookupResolve;
+        let lookupCalls = 0;
+        sb._lookupServer = () => {
+            if (sb._serverLookupPromise && sb._serverLookupVideo === 'v7jdg2k') {
+                return sb._serverLookupPromise;
+            }
+            if (sb._serverVideo === 'v7jdg2k') return Promise.resolve();
+            sb._serverVideo = 'v7jdg2k';
+            sb._serverLookupVideo = 'v7jdg2k';
+            lookupCalls++;
+            const task = new Promise((resolve) => {
+                lookupResolve = () => {
+                    sb._serverRaw = [{ start: 1, end: 267, category: 'sponsor', uuid: 'u1', server: true }];
+                    sb._mergeServer();
+                    resolve();
+                };
+            }).finally(() => {
+                if (sb._serverLookupPromise === task) {
+                    sb._serverLookupPromise = null;
+                    sb._serverLookupVideo = null;
+                }
+            });
+            sb._serverLookupPromise = task;
+            return task;
+        };
+
+        try {
+            // Start an in-flight server lookup before opening the audio format picker.
+            sb._serverVideo = null;
+            sb._serverRaw = [];
+            sb._serverSegments = [];
+            sb._serverLookupPromise = null;
+            sb._serverLookupVideo = null;
+            const inFlight = sb._lookupServer();
+
+            // 1. Direct M4A audio row: should wait for in-flight lookup and offer Trimmed vs Original.
+            document.body.innerHTML = '<div id="rx-tab-download"><div class="rx-dl-body"></div></div>';
+            dl._showFormatPicker({
+                label: 'Audio', type: 'm4a', uaKind: 'audio',
+                directUrl: 'data:application/octet-stream;base64,AAAA', size: 1024,
+            }, 'Direct Audio');
+
+            // Complete the server lookup after _showFormatPicker has been invoked.
+            lookupResolve();
+            await inFlight;
+            await new Promise((r) => setTimeout(r, 0));
+
+            const directButtons = [...document.querySelectorAll('.rx-dl-format-btn')];
+            const directButtonLabels = directButtons.map((b) => b.firstChild?.textContent?.trim());
+            const directTrimmedClicks = [];
+            dl._startTrimmedAudioDownload = (q) => directTrimmedClicks.push(q.label);
+            directButtons.find((b) => b.textContent.includes('Trimmed'))?.click();
+
+            const resolvedRanges = dl._mergeSponsorRanges(await dl._resolveSponsorSegments());
+
+            // 2. HLS Audio-only row: should also offer Trimmed vs Original and pass trimSponsor: true.
+            const hlsCalls = [];
+            dl._startDownload = (quality, title, format, opts) => {
+                hlsCalls.push({ format, trimSponsor: opts?.trimSponsor });
+            };
+            document.body.innerHTML = '<div id="rx-tab-download"><div class="rx-dl-body"></div></div>';
+            dl._showFormatPicker({
+                label: 'Audio only', type: 'm4a', uaKind: 'audio', extractAudioM4a: true,
+            }, 'HLS Audio');
+            await new Promise((r) => setTimeout(r, 0));
+
+            const hlsButtons = [...document.querySelectorAll('.rx-dl-format-btn')];
+            const hlsButtonLabels = hlsButtons.map((b) => b.firstChild?.textContent?.trim());
+            hlsButtons.find((b) => b.textContent.includes('Trimmed'))?.click();
+            hlsButtons.find((b) => b.textContent.includes('Original'))?.click();
+
+            return {
+                lookupCalls,
+                directButtonLabels,
+                directTrimmedClicks,
+                resolvedRanges,
+                hlsButtonLabels,
+                hlsCalls,
+            };
+        } finally {
+            Settings.get = realGet;
+            sb._serverEnabled = realServerEnabled;
+            sb._lookupServer = realLookupServer;
+            dl._supportsMediabunnyAudio = realMediabunnyAudio;
+            dl._hlsUrl = realHls;
+            dl._startTrimmedAudioDownload = realStartTrimmed;
+            dl._startDownload = realStartDownload;
+        }
+    });
+
+    expect(result.lookupCalls).toBe(1);
+    expect(result.directButtonLabels).toEqual(['M4A (Trimmed)', 'M4A (Original)']);
+    expect(result.directTrimmedClicks).toEqual(['Audio']);
+    expect(result.resolvedRanges).toEqual([{ start: 1, end: 267, categories: ['sponsor'] }]);
+    expect(result.hlsButtonLabels).toEqual(['M4A (Trimmed)', 'M4A (Original)']);
+    expect(result.hlsCalls).toEqual([
+        { format: 'm4a', trimSponsor: true },
+        { format: 'm4a', trimSponsor: false },
+    ]);
+});
+
 test('SubtitleSidecar reads Rumble\'s own caption tracks off the embed payload', async () => {
     const result = await inHarness(async ({ body }) => {
         document.body.innerHTML = body;

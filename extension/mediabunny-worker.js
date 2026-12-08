@@ -251,6 +251,183 @@ self.addEventListener('message', async (event) => {
         }
         return;
     }
+    if (action === 'trim-audio-m4a') {
+        const { mimeType = 'video/mp2t', trimRanges = [] } = event.data || {};
+        let stage = 'mediabunny-audio-import';
+        const reportStage = () => self.postMessage({
+            id,
+            debug: { engine: 'mediabunnyWebCodecs', stage },
+        });
+        try {
+            reportStage();
+            const {
+                Input,
+                Output,
+                ALL_FORMATS,
+                BlobSource,
+                Mp4OutputFormat,
+                BufferTarget,
+                AudioSampleSink,
+                AudioSampleSource,
+                getFirstEncodableAudioCodec,
+            } = await mediabunnyModulePromise;
+
+            stage = 'mediabunny-audio-input';
+            reportStage();
+            const sourceBlob = new Blob((buffers || []).map(normalizeBuffer), { type: mimeType });
+            const input = new Input({
+                source: new BlobSource(sourceBlob),
+                formats: ALL_FORMATS,
+            });
+            const audioTrack = await input.getPrimaryAudioTrack();
+            if (!audioTrack) {
+                throw new Error('No audio track found in stream');
+            }
+
+            const ranges = (Array.isArray(trimRanges) ? trimRanges : [])
+                .map((r) => ({ start: Number(r?.start), end: Number(r?.end) }))
+                .filter((r) => Number.isFinite(r.start) && Number.isFinite(r.end) && r.end > r.start && r.end > 0)
+                .map((r) => ({ start: Math.max(0, r.start), end: r.end }))
+                .sort((a, b) => a.start - b.start)
+                .reduce((acc, r) => {
+                    const last = acc[acc.length - 1];
+                    if (last && r.start <= last.end) last.end = Math.max(last.end, r.end);
+                    else acc.push({ ...r });
+                    return acc;
+                }, []);
+
+            stage = 'mediabunny-audio-output';
+            reportStage();
+            const bitrate = 128000;
+            const codec = await getFirstEncodableAudioCodec(['aac', 'opus'], {
+                numberOfChannels: audioTrack.numberOfChannels,
+                sampleRate: audioTrack.sampleRate,
+                bitrate,
+            });
+            if (!codec) {
+                throw new Error('No supported M4A audio encoder (AAC/Opus) in this browser');
+            }
+            const sink = new AudioSampleSink(audioTrack);
+            const audioSource = new AudioSampleSource({ codec, bitrate });
+            const target = new BufferTarget();
+            const output = new Output({
+                format: new Mp4OutputFormat(),
+                target,
+            });
+            output.addAudioTrack(audioSource);
+            await output.start();
+
+            stage = 'mediabunny-audio-encode';
+            reportStage();
+            let baseTimestamp = null;
+            let removedSeconds = 0;
+            let rangeIdx = 0;
+
+            for await (const sample of sink.samples()) {
+                try {
+                    if (baseTimestamp === null) {
+                        baseTimestamp = Number.isFinite(sample.timestamp) ? sample.timestamp : 0;
+                    }
+                    const sStart = Math.max(0, sample.timestamp - baseTimestamp);
+                    const sDur = sample.duration;
+                    const sEnd = sStart + sDur;
+
+                    while (rangeIdx < ranges.length && ranges[rangeIdx].end <= sStart) {
+                        rangeIdx++;
+                    }
+
+                    if (rangeIdx >= ranges.length || sEnd <= ranges[rangeIdx].start) {
+                        sample.setTimestamp(Math.max(0, sStart - removedSeconds));
+                        await audioSource.add(sample);
+                        continue;
+                    }
+
+                    if (sStart >= ranges[rangeIdx].start && sEnd <= ranges[rangeIdx].end) {
+                        removedSeconds += sDur;
+                        continue;
+                    }
+
+                    // Sample straddles one or more sponsor boundaries: keep only
+                    // the sub-intervals outside ranges and trim at exact frame offsets.
+                    let cursor = sStart;
+                    let idx = rangeIdx;
+                    while (cursor < sEnd && idx < ranges.length && ranges[idx].start < sEnd) {
+                        const r = ranges[idx];
+                        if (r.start > cursor) {
+                            const fStart = Math.max(0, Math.round((cursor - sStart) * sample.sampleRate));
+                            const fEnd = Math.min(sample.numberOfFrames, Math.round((r.start - sStart) * sample.sampleRate));
+                            if (fEnd > fStart) {
+                                const piece = sample.trim(fStart, fEnd);
+                                try {
+                                    const pieceRelStart = Math.max(0, piece.timestamp - baseTimestamp);
+                                    piece.setTimestamp(Math.max(0, pieceRelStart - removedSeconds));
+                                    await audioSource.add(piece);
+                                } finally {
+                                    piece.close();
+                                }
+                            }
+                        }
+                        const cutEnd = Math.min(sEnd, r.end);
+                        if (cutEnd > cursor) {
+                            removedSeconds += cutEnd - cursor;
+                            cursor = cutEnd;
+                        }
+                        if (r.end <= sEnd) idx++;
+                        else break;
+                    }
+                    if (cursor < sEnd) {
+                        const fStart = Math.max(0, Math.round((cursor - sStart) * sample.sampleRate));
+                        const fEnd = sample.numberOfFrames;
+                        if (fEnd > fStart) {
+                            const piece = sample.trim(fStart, fEnd);
+                            try {
+                                const pieceRelStart = Math.max(0, piece.timestamp - baseTimestamp);
+                                piece.setTimestamp(Math.max(0, pieceRelStart - removedSeconds));
+                                await audioSource.add(piece);
+                            } finally {
+                                piece.close();
+                            }
+                        }
+                    }
+                    rangeIdx = idx;
+                } finally {
+                    sample.close();
+                }
+            }
+
+            audioSource.close();
+            await output.finalize();
+            stage = 'mediabunny-audio-validate';
+            reportStage();
+            if (!target.buffer || !target.buffer.byteLength) {
+                throw new Error('Mediabunny produced an empty M4A buffer');
+            }
+            const blob = new Blob([target.buffer], { type: 'audio/mp4' });
+            self.postMessage({
+                id,
+                blob,
+                removedSeconds,
+                diagnostic: {
+                    engine: 'mediabunnyWebCodecs',
+                    stage: 'complete',
+                    removedSeconds,
+                    trimRangeCount: ranges.length,
+                    webCodecs: typeof AudioEncoder === 'function',
+                },
+            });
+        } catch (error) {
+            self.postMessage({
+                id,
+                error: error?.message || 'Mediabunny M4A conversion failed',
+                diagnostic: {
+                    engine: 'mediabunnyWebCodecs',
+                    stage,
+                    webCodecs: typeof AudioEncoder === 'function',
+                },
+            });
+        }
+        return;
+    }
     if (action !== 'transmux-mediabunny') return;
     let stage = 'mediabunny-input';
     const reportStage = () => self.postMessage({

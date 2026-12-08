@@ -2712,5 +2712,57 @@
   "segmentServerTestSaveFirst": {
     "message": "Speichere zuerst deine Änderungen. Der Test nutzt die gespeicherte Adresse.",
     "description": "Options page: segment server field helper."
+  },
+  "dlCancelled": {
+    "message": "Download abgebrochen.",
+    "description": "In-page UI string (shared core)."
+  },
+  "dlConvertingM4a": {
+    "message": "M4A-Audio wird extrahiert und gekürzt…",
+    "description": "In-page UI string (shared core)."
+  },
+  "dlDone": {
+    "message": "Download abgeschlossen!",
+    "description": "In-page UI string (shared core)."
+  },
+  "dlFetchingAudio": {
+    "message": "Audiostream wird abgerufen…",
+    "description": "In-page UI string (shared core)."
+  },
+  "dlM4aAudio": {
+    "message": "M4A",
+    "description": "In-page UI string (shared core)."
+  },
+  "dlM4aAudioNote": {
+    "message": "Nur Audio (AAC)",
+    "description": "In-page UI string (shared core)."
+  },
+  "dlM4aOriginal": {
+    "message": "M4A (Original)",
+    "description": "In-page UI string (shared core)."
+  },
+  "dlM4aOriginalNote": {
+    "message": "Direkter Browser-Download",
+    "description": "In-page UI string (shared core)."
+  },
+  "dlM4aTrimDone": {
+    "message": "Download abgeschlossen! {time} an Sponsor-Segmenten entfernt.",
+    "description": "In-page UI string (shared core)."
+  },
+  "dlM4aTrimmed": {
+    "message": "M4A (Gekürzt)",
+    "description": "In-page UI string (shared core)."
+  },
+  "dlM4aTrimmedNote": {
+    "message": "Entfernt {count} Sponsor-Segmente ({time})",
+    "description": "In-page UI string (shared core)."
+  },
+  "dlSelectedAudio": {
+    "message": "Ausgewählt: {quality}",
+    "description": "In-page UI string (shared core)."
+  },
+  "dlTrimmingM4a": {
+    "message": "Sponsor-Segmente werden aus M4A entfernt…",
+    "description": "In-page UI string (shared core)."
   }
 }
