@@ -5,6 +5,7 @@ const assert = require('assert/strict');
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
+const { webcrypto } = require('crypto');
 const { resolveObjectURL } = require('buffer');
 
 const ROOT = path.resolve(__dirname, '..');
@@ -43,7 +44,7 @@ async function main() {
         Blob,
         TextEncoder,
         TextDecoder,
-        crypto,
+        crypto: globalThis.crypto || webcrypto,
         console,
         setTimeout: (fn, delay) => timers.push({ fn, delay }),
         clearTimeout() {},

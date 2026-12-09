@@ -37,8 +37,34 @@ function findFirefoxBinary() {
 }
 
 const FIREFOX_BINARY = findFirefoxBinary();
-const GECKODRIVER_BINARY = process.env.RUMBLEX_GECKODRIVER_BINARY || 'geckodriver';
 const GITHUB_API_ORIGIN = 'https://api.github.com/*';
+
+function resolveNpxCommand() {
+    const npxCli = process.platform === 'win32'
+        ? path.join(path.dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npx-cli.js')
+        : null;
+    return npxCli
+        ? { command: process.execPath, prefixArgs: [npxCli] }
+        : { command: 'npx', prefixArgs: [] };
+}
+
+function resolveGeckodriverCommand() {
+    if (process.env.RUMBLEX_GECKODRIVER_BINARY) {
+        return { command: process.env.RUMBLEX_GECKODRIVER_BINARY, prefixArgs: [] };
+    }
+    const probe = spawnSync('geckodriver', ['--version'], {
+        stdio: 'ignore',
+        windowsHide: true,
+        timeout: 5000,
+    });
+    if (!probe.error) {
+        return { command: 'geckodriver', prefixArgs: [] };
+    }
+    // Fall back to npx geckodriver@4 (Node 18+ compatible) when no system
+    // geckodriver binary is installed (e.g., Linux Mint transitional package).
+    const { command, prefixArgs } = resolveNpxCommand();
+    return { command, prefixArgs: [...prefixArgs, '--yes', 'geckodriver@4'] };
+}
 
 function stageExtension(baseUrl) {
     const stage = fs.mkdtempSync(path.join(os.tmpdir(), 'rumblex-firefox-smoke-'));
@@ -255,9 +281,11 @@ async function webdriverRequest(port, method, route, body, timeoutMs = 30000) {
     return payload.value;
 }
 
-async function waitForWebdriver(port, child, log) {
-    const deadline = Date.now() + 15000;
+async function waitForWebdriver(port, child, log, getSpawnError) {
+    const deadline = Date.now() + 30000;
     while (Date.now() < deadline) {
+        const spawnError = getSpawnError?.();
+        if (spawnError) throw spawnError;
         if (child.exitCode !== null) throw new Error(`geckodriver exited ${child.exitCode}\n${log()}`);
         try {
             const status = await webdriverRequest(port, 'GET', '/status');
@@ -284,7 +312,9 @@ async function runOptionalPermissionSmoke(stage, baseUrl) {
     const xpi = path.join(os.tmpdir(), `rumblex-firefox-permission-${process.pid}-${Date.now()}.xpi`);
     fs.writeFileSync(xpi, createDeterministicZip(collectArchiveEntries(stage)));
 
-    const child = spawn(GECKODRIVER_BINARY, [
+    const geckodriver = resolveGeckodriverCommand();
+    const child = spawn(geckodriver.command, [
+        ...geckodriver.prefixArgs,
         '--port', String(port),
         '--allow-system-access',
         '--log', 'error',
@@ -293,16 +323,18 @@ async function runOptionalPermissionSmoke(stage, baseUrl) {
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
     });
+    let spawnError = null;
     let driverLog = '';
     const collect = (chunk) => {
         driverLog = (driverLog + String(chunk)).slice(-12000);
     };
+    child.once('error', (error) => { spawnError = error; });
     child.stdout.on('data', collect);
     child.stderr.on('data', collect);
 
     let sessionId;
     try {
-        await waitForWebdriver(port, child, () => driverLog);
+        await waitForWebdriver(port, child, () => driverLog, () => spawnError);
         const session = await webdriverRequest(port, 'POST', '/session', {
             capabilities: {
                 alwaysMatch: {
@@ -447,12 +479,8 @@ async function main() {
     const address = server.address();
     const baseUrl = `http://127.0.0.1:${address.port}/`;
     const stage = stageExtension(baseUrl);
-    const npxCli = process.platform === 'win32'
-        ? path.join(path.dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npx-cli.js')
-        : null;
-    const command = npxCli ? process.execPath : 'npx';
-    const args = npxCli ? [npxCli] : [];
-    const child = spawn(command, [...args,
+    const npx = resolveNpxCommand();
+    const child = spawn(npx.command, [...npx.prefixArgs,
         '--yes',
         `web-ext@${WEB_EXT_VERSION}`,
         'run',
